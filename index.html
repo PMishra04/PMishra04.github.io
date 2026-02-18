@@ -1,0 +1,694 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Directional Erosion</title>
+    <style>
+        body {margin: 0; overflow: hidden; background: #111; font-family: 'Segoe UI', monospace; display: flex;}
+        canvas#simCanvas {display: block; width: 65vw; height: 100vh; outline: none;}
+        #sidebar {width: 35vw; height: 100vh; background: #1a1a1a; border-left: 1px solid #333; display: flex; flex-direction: column; color: #ccc;}
+        #controls {padding: 15px; background: rgba(30,30,30,0.5); border-bottom: 1px solid #333;}
+        h2 {margin: 0 0 10px 0; font-size: 14px; color: #dcb; text-transform: uppercase; letter-spacing: 1px;}
+        .row {display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; font-size: 11px; color: #aaa;}
+        .row span.val {color: #fff; font-family: monospace;}
+        button {background: #333; color: #eee; border: 1px solid #555; padding: 8px; width: 100%; margin-top: 5px; cursor: pointer; border-radius: 4px; font-weight: 600; font-size: 11px; transition: all 0.2s;}
+        button:hover {background: #444; border-color: #aaa; color: #fff;}
+        button.primary { background: #cba; color: #111; border-color: #edc;}
+        button.active {background: #f84; color: #fff; border-color: #fca;}
+        .plot-container {flex: 1; overflow-y: auto; padding: 15px; display: flex; flex-direction: column; gap: 15px; }
+        .chart-box {background: #222; border: 1px solid #333; border-radius: 4px; padding: 5px; min-height: 160px; display: flex; flex-direction: column; }
+        .chart-header {font-size: 11px; color: #aaa; padding: 4px 8px; display: flex; justify-content: space-between; background: #1f1f1f; border-radius: 4px 4px 0 0; }
+        canvas.plot {width: 100%; height: 100%; flex: 1; background: #151515; display: block;}
+        .status-dot {width: 8px; height: 8px; border-radius: 50%; background: #444; margin-right: 6px;}
+        .status-busy {background: #f44; box-shadow: 0 0 5px #f44;}
+        .status-idle {background: #4f4; box-shadow: 0 0 5px #4f4;}
+        
+        .legend {display: flex; gap: 10px; margin-top: 10px; font-size: 10px;}
+        .legend-item {display: flex; align-items: center;}
+        .color-box {width: 10px; height: 10px; margin-right: 4px; border-radius: 2px;}
+    </style>
+</head>
+<body>
+    <canvas id="simCanvas"></canvas>
+
+    <div style="color:#aaa; position:absolute; top:0%; left:2.5%"><h5>Drag mouse to change viewing direction, scroll to zoom.</h5></div>
+    
+    <div id="sidebar">
+        <div id="controls">
+            <h2>Simulation Controls</h2>
+            <div class="row">
+                <div style="display:flex; align-items:center;">
+                    <div id="statusDot" class="status-dot"></div>
+                    <span id="statusText">Idle</span>
+                </div>
+                <span>Events: <span id="eventCount" class="val" style="color:#fc8">0</span></span>
+            </div>
+            
+            <button id="btnToggleSim" class="primary">Start Rain Loop</button>
+            
+            <div class="row" style="margin-top:10px;">
+                <span>Simulation Speed <span id="speedVal" class="val">8x</span></span>
+                <input type="range" id="simSpeed" min="1" max="15" value="8">
+            </div>
+
+            <div class="legend">
+                <div class="legend-item"><div class="color-box" style="background:#eec;"></div>Top Soil</div>
+                <div class="legend-item"><div class="color-box" style="background:#da4;"></div>-1 depth</div>
+                <div class="legend-item"><div class="color-box" style="background:#972;"></div>-2 depth</div>
+                <div class="legend-item"><div class="color-box" style="background:#532;"></div><= -3 depth</div>
+            </div>
+
+            <button id="reset" style="background:#422; margin-top:15px;">Reset Terrain & Data</button>
+        </div>
+
+        <div class="plot-container">
+            <div class="chart-box">
+                <div class="chart-header">Activity</div>
+                <canvas id="plotActivity"></canvas>
+            </div>
+            <div class="chart-box">
+                <div class="chart-header">Avalanche Size Distribution</div>
+                <canvas id="plotSize"></canvas>
+            </div>
+            <div class="chart-box">
+                <div class="chart-header">Avalanche Duration Distribution</div>
+                <canvas id="plotDuration"></canvas>
+            </div>
+        </div>
+    </div>
+    
+    <script>
+        const canvas = document.getElementById('simCanvas');
+        const gl = canvas.getContext('webgl2');
+        if (!gl || !gl.getExtension('EXT_color_buffer_float')) alert("Please enable WebGL2 in your browser.");
+
+        const GRID_SIZE = 128; // 128 by 128 cells
+        const GRID_AREA = GRID_SIZE * GRID_SIZE;
+        
+        let simSteps = 10; // how many steps of simulation for every frame drawn?
+        let avalancheCount = 0;
+        let pixelBuf = new Float32Array(4); // num blocks falling is computed on the GPU. This is for reading it on the CPU. Sand moving/still state is known on the CPU from this.
+        
+        let historyAct = new Array(200).fill(0); // activity of last 200 frames stored for activity plot
+        let distSize = new Map(); // size distribution
+        let distDur = new Map(); // duration distribution
+        let maxS = 1, maxFreqS = 10; // size plot initial limits
+        let maxD = 1, maxFreqD = 10; // duration plot initial limits
+        
+        let isAvalanching = false; 
+        let currentAvSize = 0; // total blocks moved after one rain event 
+        let currentAvDur = 0; // no. of animation frames
+        let idleFrames = 0;
+        
+        // VERTEX SHADER - (128x128) 1x1x1 cubes for terrain
+        const vsRender = `#version 300 es
+        in vec3 position; in vec3 normal; in vec3 offset; in float initHeight; // normal: for lighting, offset: location in horizontal grid
+        uniform sampler2D uState; uniform int uGridSize; // state: height 
+        uniform mat4 uProjection; uniform mat4 uView; // camera
+        out vec3 vNormal; out vec3 vColor; out float vOcc; // output vectors for fragment shader
+
+        void main() {
+            ivec2 gridPos = ivec2(gl_InstanceID % uGridSize, gl_InstanceID / uGridSize); // takes cubes's ID (0-128*128) and converts to 2D coordinates
+            vec4 state = texelFetch(uState, gridPos, 0); // obtain color vector
+            
+            float h = state.r; // red channel
+            float initH = state.a; // alpha channel - repurposed for storing initial height
+            h = floor(h); // discrete heights
+            
+            if(h < 0.5) {gl_Position = vec4(0); return;}
+            
+            vec3 pos = position;
+            pos.y *= h; // stretch the 1 unit cube vertically acc to its height
+            pos.x *= 0.95; pos.z *= 0.95; // for ease of visualization 
+            pos.x += offset.x; pos.z += offset.z; pos.y += h * 0.5; // set the column in horizonatal grid, center it vertically
+            
+            gl_Position = uProjection * uView * vec4(pos, 1.0); // draw columns acc to camera angle
+            vNormal = normal; // out
+
+            float diff = initH - h; // initial height - current
+            vec3 col;
+            if (diff < 0.5) col = vec3(0.980, 0.898, 0.854); // no erosion or deposition 
+            else if (diff < 1.5) col = vec3(0.85, 0.65, 0.25); // 1 unit (height) of erosion
+            else if (diff < 2.5) col = vec3(0.6, 0.45, 0.1); // 2 units of erosion
+            else col = vec3(0.313, 0.215, 0.212); // 3 or more units eroded
+
+            vColor = col;
+            vOcc = 0.5 + 0.5 * (position.y + 0.5); // occlusion (shadows)
+        }`;
+        
+        // FRAGMENT SHADER - apply light and shadows
+        const fsRender = `#version 300 es
+        precision highp float; in vec3 vNormal; in vec3 vColor; in float vOcc; out vec4 fragColor; 
+        
+        void main() {
+            vec3 light = normalize(vec3(0.4, 0.7, 0.5)); // sun's location
+            float diff = pow(max(dot(vNormal, light), 0.0), 0.8); // diffuse lighting
+            vec3 ambient = vec3(0.2, 0.2, 0.2); // base brightness
+            fragColor = vec4(vColor * (ambient + vec3(0.8) * diff) * vOcc, 1.0); // terrain col*(ambient light + sunlight)*shadow
+        }`;
+        
+        // FRAGMENT SHADER - simulator. Uses a texture where each pixel represents a grid point
+        const fsSim = `#version 300 es
+        precision highp float;
+        uniform sampler2D uState; uniform int uGridSize; uniform int uMode; 
+        out vec4 newState;
+
+        void main() {
+            ivec2 c = ivec2(gl_FragCoord.xy);
+            vec4 state = texelFetch(uState, c, 0);
+            float h = state.r; // height
+            float w = state.g; // water accumulation
+            float prevH = state.b; // previous height 
+            float initH = state.a; // initial height in terrain
+
+            prevH = h; // save current height to history
+            
+            // adding (uMode 1) or allowing fall (uMode 2)
+            if (uMode == 1) {
+                w += 1.0; // rain filling up
+                newState = vec4(h, w, prevH, initH); 
+                return;
+            }
+
+            if (uMode == 2) { // avalanche mode
+                if (w >= 100.0) {
+                    float lowestH = h;
+                    bool canFlow = false;
+                    
+                    // check 8 neighbours
+                    for(int y=-1; y<=1; y++) {
+                        for(int x=-1; x<=1; x++) {
+                            if(x==0 && y==0) continue;
+                            ivec2 nc = c + ivec2(x,y);
+                            
+                            // if currently at grid edge, fall into void
+                            if (nc.x < 0 || nc.x >= uGridSize || nc.y < 0 || nc.y >= uGridSize) {
+                                canFlow = true; 
+                            } else { // find lowest height neighbour
+                                float nh = texelFetch(uState, nc, 0).r;
+                                if (nh < lowestH) {lowestH = nh; canFlow = true;}
+                            }
+                        }
+                    }
+                    if (canFlow) {h -= 1.0; w -= 100.0;} // flowing --> drop height by 1, drop water level by 100
+                }
+                
+                // should sand be obtained? Look at 8 neighbours
+                for(int y=-1; y<=1; y++) {
+                    for(int x=-1; x<=1; x++) {
+                        if(x==0 && y==0) continue;
+                        
+                        ivec2 nc = c + ivec2(x,y); // neighbour
+                        
+                        if (nc.x >= 0 && nc.x < uGridSize && nc.y >= 0 && nc.y < uGridSize) {
+                            vec2 nState = texelFetch(uState, nc, 0).rg;
+                            float nh = nState.r; // height
+                            float nw = nState.g; // water level
+                            
+                            // is neighbour at threshold?
+                            if (nw >= 100.0) { 
+                                float nLowestH = nh;
+                                ivec2 target = ivec2(100,100); 
+                                bool nCanFlow = false;
+                                bool neighborFallsOffEdge = false;
+                                
+                                // check lowest block surrounding neighbour
+                                for(int ny=-1; ny<=1; ny++) {
+                                    for(int nx=-1; nx<=1; nx++) {
+                                        if(nx==0 && ny==0) continue;
+                                        ivec2 nnc = nc + ivec2(nx,ny);
+                                        if (nnc.x < 0 || nnc.x >= uGridSize || nnc.y < 0 || nnc.y >= uGridSize) {
+                                            neighborFallsOffEdge = true; 
+                                        } else {
+                                            float nnh = texelFetch(uState, nnc, 0).r;
+                                            if (nnh < nLowestH) { nLowestH = nnh; target = ivec2(nx, ny); nCanFlow = true;} // target is where neighbour's water should flow 
+                                        }
+                                    }
+                                }
+
+                                if (!neighborFallsOffEdge && nCanFlow) { // check if neighbour's target is current cell
+                                    if (target.x == -x && target.y == -y) {h += 1.0; w += 50.0; }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            newState = vec4(h, w, prevH, initH); 
+        }`;
+        
+        // FRAGMENT SHADER - counts how many blocks moved
+        const fsReduce = `#version 300 es
+        precision highp float;
+        uniform sampler2D uState; uniform int uGridSize;
+        out vec4 result;
+
+        void main() { 
+            float totalTopples = 0.0; 
+            float totalWater = 0.0; 
+            
+            // go through all cells and fetch their data
+            for(int y=0; y<uGridSize; y++) {
+                for(int x=0; x<uGridSize; x++) {
+                    vec4 s = texelFetch(uState, ivec2(x,y), 0);
+                    if (abs(s.r - s.b) > 0.5) { // toppling is counted by comparing current height to height last frame
+                        totalTopples += 1.0;
+                    }
+                    // totalWater += s.g;
+                }
+            }
+            result = vec4(totalTopples, 0.0, 0.0, 1.0);
+        }`;
+        
+        // FRAGMENT SHADER - landscape generator. runs once at the beginning. 
+        const fsGen = `#version 300 es
+        precision highp float; out vec4 fragColor; uniform int uGridSize; uniform float uSeed;
+        
+        // psuedo random sin hash
+        float hash(vec2 p) {return fract(sin(dot(p, vec2(9.3615, 73.2317))) * 45681.5493);}
+        
+        // smooth out noise by Hermite blending
+        float noise(vec2 p) {vec2 i=floor(p), f=fract(p); f=f*f*(3.0-2.0*f); return mix(mix(hash(i),hash(i+vec2(1,0)),f.x), mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),f.x),f.y);}
+        
+        // fractal brownian motion - realistic terrains
+        float fbm(vec2 p) {float v=0.0, amp=0.5; for(int i=0; i<4; i++){v+=noise(p)*amp; p=p*2.0+vec2(100.0); amp*=0.5;} return v;}
+        
+        void main() {
+            vec2 uv = gl_FragCoord.xy / float(uGridSize);
+            vec2 p = uv * 3.0 + vec2(uSeed);
+            float h = fbm(p) * 60.0 + 10.0; // scale noise 
+            h = floor(h); // discrete height
+            float initWater = 1.0 + hash(uv * 10.0 + uSeed) * 98.0; // random initial water for every block
+            fragColor = vec4(h, initWater, h, h);
+        }`;
+        
+        // create webgl program
+        function createProgram(vs, fs) {
+            const prog = gl.createProgram();
+            
+            // load, read, compile vertex shader
+            const v = gl.createShader(gl.VERTEX_SHADER); gl.shaderSource(v, vs); gl.compileShader(v);
+            
+            // load, read, compile fragment shader 
+            const f = gl.createShader(gl.FRAGMENT_SHADER); gl.shaderSource(f, fs); gl.compileShader(f);
+            
+            gl.attachShader(prog, v); gl.attachShader(prog, f); gl.linkProgram(prog);
+            return prog;
+        }
+        
+        const progRender = createProgram(vsRender, fsRender); // makes the 3D scene
+        const progSim = createProgram(`#version 300 es\nin vec4 p;void main(){gl_Position=p;}`, fsSim); // simulator
+        const progReduce = createProgram(`#version 300 es\nin vec4 p;void main(){gl_Position=p;}`, fsReduce); // counter
+        const progGen = createProgram(`#version 300 es\nin vec4 p;void main(){gl_Position=p;}`, fsGen); // terrain
+
+        // defines a cube - coordinates of 8 corners
+        const cubeV = new Float32Array([0.5,0.5,0.5,0.5,-0.5,0.5,-0.5,-0.5,0.5,-0.5,0.5,0.5,0.5,0.5,-0.5,0.5,-0.5,-0.5,-0.5,-0.5,-0.5,-0.5,0.5,-0.5,0.5,0.5,0.5,0.5,0.5,-0.5,-0.5,0.5,-0.5,-0.5,0.5,0.5,0.5,-0.5,0.5,0.5,-0.5,-0.5,-0.5,-0.5,-0.5,-0.5,-0.5,0.5,0.5,0.5,0.5,0.5,-0.5,0.5,0.5,-0.5,-0.5,0.5,0.5,-0.5,-0.5,0.5,0.5,-0.5,-0.5,0.5,-0.5,-0.5,-0.5,-0.5,-0.5,0.5,-0.5]);
+        
+        // normals - orientations of each cube face 
+        const cubeN = new Float32Array([0,0,1,0,0,1,0,0,1,0,0,1,0,0,-1,0,0,-1,0,0,-1,0,0,-1,0,1,0,0,1,0,0,1,0,0,1,0,0,-1,0,0,-1,0,0,-1,0,0,-1,0,1,0,0,1,0,0,1,0,0,1,0,0,-1,0,0,-1,0,0,-1,0,0,-1,0,0]);
+        
+        // draw squares from triangles
+        const cubeI = new Uint16Array([0,1,2,0,2,3,4,6,5,4,7,6,8,9,10,8,10,11,12,14,13,12,15,14,16,17,18,16,18,19,20,22,21,20,23,22]);
+        
+        // horizontal (centered) grid positions for every block
+        const offsets = new Float32Array(GRID_AREA*3);
+        for(let y=0; y<GRID_SIZE; y++) for(let x=0; x<GRID_SIZE; x++) {let i=(y*GRID_SIZE+x)*3; offsets[i]=x-GRID_SIZE/2; offsets[i+1]=0; offsets[i+2]=y-GRID_SIZE/2;}
+        
+        // send arrays to GPU VRAM
+        const vboPos = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, vboPos); gl.bufferData(gl.ARRAY_BUFFER, cubeV, gl.STATIC_DRAW);
+        const vboNorm = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, vboNorm); gl.bufferData(gl.ARRAY_BUFFER, cubeN, gl.STATIC_DRAW);
+        const ebo = gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ebo); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, cubeI, gl.STATIC_DRAW);
+        const vboOff = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, vboOff); gl.bufferData(gl.ARRAY_BUFFER, offsets, gl.STATIC_DRAW);
+        const vboQuad = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, vboQuad); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1,1,-1,-1,1,1,1]), gl.STATIC_DRAW);
+        
+        // ping-ponging - in frame 1, read from A and write to B; vice versa in frame 2
+        const texState = [gl.createTexture(), gl.createTexture()];
+        const fboState = [gl.createFramebuffer(), gl.createFramebuffer()];
+        
+        texState.forEach((t, i) => {
+            gl.bindTexture(gl.TEXTURE_2D, t);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, GRID_SIZE, GRID_SIZE, 0, gl.RGBA, gl.FLOAT, null);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, fboState[i]);
+            gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+        });
+
+        // counter for statistics
+        const texReduce = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, texReduce);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, 1, 1, 0, gl.RGBA, gl.FLOAT, null);
+        const fboReduce = gl.createFramebuffer();
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fboReduce);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texReduce, 0);
+
+        let currIdx = 0; // ping pong buffer reading/writing
+        let rotY=-0.7, rotX=0.7, zoom=200; // camera settings
+        
+        // initialize terrain, data
+        function init() {
+            gl.useProgram(progGen);
+            
+            currIdx = 0; 
+            gl.bindFramebuffer(gl.FRAMEBUFFER, fboState[currIdx]);
+            gl.viewport(0,0,GRID_SIZE,GRID_SIZE);
+            
+            // pass uniforms to shader
+            gl.uniform1i(gl.getUniformLocation(progGen, 'uGridSize'), GRID_SIZE);
+            gl.uniform1f(gl.getUniformLocation(progGen, 'uSeed'), Math.random()*500);
+            
+            // generate landscape
+            gl.bindBuffer(gl.ARRAY_BUFFER, vboQuad);
+            gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0); gl.enableVertexAttribArray(0);
+            gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+            
+            // reset statistics and graph limits
+            currentState = STATE.IDLE;
+            historyAct.fill(0);
+            distSize.clear(); distDur.clear();
+            avalancheCount = 0;
+            maxS=10; maxD=10;
+            document.getElementById('eventCount').innerText = "0";
+            updateStatus(0);
+        }
+        
+        // idle: nothing is happening, rain: add global rain, relax: let the system relax. 
+        const STATE = {IDLE: 0, RAIN: 1, RELAX: 2};
+        let currentState = STATE.IDLE;
+        
+        // runs every frame
+        function update() {
+            if (currentState === STATE.IDLE) return;
+            
+            let framesToRun = simSteps; // calculate steps before drawing 1 frame
+            if (currentState === STATE.RAIN) framesToRun = 1;
+
+            for(let i=0; i<framesToRun; i++) {
+                let uMode = 0; 
+                // relax after global rain step, reset counters for current event
+                if (currentState === STATE.RAIN) {
+                    uMode = 1; 
+                    currentState = STATE.RELAX; 
+                    isAvalanching = false;
+                    currentAvSize = 0;
+                    currentAvDur = 0;
+                    idleFrames = 0;
+                } else if (currentState === STATE.RELAX) {
+                    uMode = 2;
+                    currentAvDur++; // update counter during event
+                }
+                
+                gl.useProgram(progSim);
+                gl.bindBuffer(gl.ARRAY_BUFFER, vboQuad);
+                gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0); gl.enableVertexAttribArray(0);
+                gl.uniform1i(gl.getUniformLocation(progSim, 'uGridSize'), GRID_SIZE);
+                gl.uniform1i(gl.getUniformLocation(progSim, 'uMode'), uMode);
+                // ping-ponging
+                const next = 1 - currIdx;
+                gl.bindFramebuffer(gl.FRAMEBUFFER, fboState[next]);
+                gl.viewport(0, 0, GRID_SIZE, GRID_SIZE);
+                gl.activeTexture(gl.TEXTURE0); 
+                gl.bindTexture(gl.TEXTURE_2D, texState[currIdx]);
+                gl.uniform1i(gl.getUniformLocation(progSim, 'uState'), 0);
+                gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+                currIdx = next;
+
+                // reads every step for statistics
+                gl.useProgram(progReduce);
+                gl.bindFramebuffer(gl.FRAMEBUFFER, fboReduce);
+                gl.viewport(0, 0, 1, 1);
+                gl.activeTexture(gl.TEXTURE0); 
+                gl.bindTexture(gl.TEXTURE_2D, texState[currIdx]);
+                gl.uniform1i(gl.getUniformLocation(progReduce, 'uState'), 0);
+                gl.uniform1i(gl.getUniformLocation(progReduce, 'uGridSize'), GRID_SIZE);
+                gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+                gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.FLOAT, pixelBuf);
+                
+                let toppleCount = pixelBuf[0];
+                
+                // record statistics
+                if (currentState === STATE.RELAX) {
+                    currentAvSize += toppleCount;
+                    if (toppleCount > 0.5) { 
+                        idleFrames = 0;
+                        isAvalanching = true;
+                    } else {
+                        idleFrames++;
+                    }
+                    
+                    // if system has stopped for 5 frames, event has finished
+                    if (idleFrames > 5) {
+                        if (currentAvSize > 0) record(currentAvSize, currentAvDur);
+                        currentState = STATE.RAIN; 
+                    }
+                }
+                
+                // update activity 
+                if (i % 2 === 0) {
+                    historyAct.shift(); historyAct.push(toppleCount);
+                }
+                if (i===0) updateStatus(toppleCount > 0 ? 1 : 0);
+            }
+        }
+        
+        // statistics
+        function record(s, d) {
+            avalancheCount++;
+            document.getElementById('eventCount').innerText = avalancheCount.toLocaleString();
+            distSize.set(s, (distSize.get(s)||0)+1);
+            
+            // axis limits
+            if(s > maxS) maxS = s;
+            if((distSize.get(s)||0) > maxFreqS) maxFreqS = distSize.get(s);
+            distDur.set(d, (distDur.get(d)||0)+1);
+            if(d > maxD) maxD = d;
+            if((distDur.get(d)||0) > maxFreqD) maxFreqD = distDur.get(d);
+        }
+        
+        // status display
+        let lastStatus = -1;
+        function updateStatus(act) {
+            if (act !== lastStatus) {
+                const dot = document.getElementById('statusDot');
+                const txt = document.getElementById('statusText');
+                if(act > 0) { dot.className="status-dot status-busy"; txt.innerText="Toppling"; txt.style.color="#f88"; } 
+                else { dot.className="status-dot status-idle"; txt.innerText="Idle"; txt.style.color="#8f8"; }
+                lastStatus = act;
+            }
+        }
+        
+        // drawing graphs
+        let frameCount = 0;
+        function drawPlots() {
+            frameCount++;
+            if (frameCount % 5 !== 0) return; // draw every 5 frames
+            
+            drawTimePlot('plotActivity', historyAct);
+            if (avalancheCount % 10 === 0) { // draw every 10 full events
+                drawLogLog('plotSize', distSize, maxS, maxFreqS, "#fc8");
+                drawLogLog('plotDuration', distDur, maxD, maxFreqD, "#8cf");
+            }
+        }
+
+        function drawTimePlot(id, data) {
+            const c=document.getElementById(id); const ctx=c.getContext('2d');
+            c.width=c.clientWidth; c.height=c.clientHeight;
+            ctx.fillStyle="#151515"; ctx.fillRect(0,0,c.width,c.height);
+            
+            // margins
+            const padL=45, padR=10, padB=30, padT=10;
+            const plotW = c.width - padL - padR;
+            const plotH = c.height - padT - padB;
+            
+            // find peak for auto scale
+            let max=10; for(let v of data) if(v>max) max=v;
+            
+            // Draw axes
+            ctx.strokeStyle="#444"; ctx.lineWidth=1.5;
+            ctx.beginPath();
+            ctx.moveTo(padL, padT);
+            ctx.lineTo(padL, padT + plotH);
+            ctx.lineTo(padL + plotW, padT + plotH);
+            ctx.stroke();
+            
+            // y-axis labels (4 labels)
+            ctx.fillStyle="#bbb"; ctx.font="10px monospace"; ctx.textAlign="right";
+            for(let i=0; i<=3; i++) {
+                let val = max * (1 - i/3);
+                let y = padT + (i/3) * plotH;
+                ctx.fillText(Math.round(val), padL - 5, y + 4);
+            }
+            
+            // x axis label
+            ctx.textAlign="center";
+            ctx.fillText("Time (frames)", padL + plotW/2, c.height - 5);
+            
+            // y axis label (rotated)
+            ctx.save();
+            ctx.translate(12, padT + plotH/2);
+            ctx.rotate(-Math.PI/2);
+            ctx.fillText("Toppling Events", 0, 0);
+            ctx.restore();
+            
+            // draw data
+            ctx.strokeStyle="#4f4"; ctx.lineWidth=2;
+            ctx.beginPath();
+            for(let i=0; i<data.length; i++) {
+                let x = padL + (i/(data.length-1)) * plotW;
+                let y = padT + plotH - (data[i]/max) * plotH;
+                if(i==0) ctx.moveTo(x,y); else ctx.lineTo(x,y);
+            }
+            ctx.stroke();
+        }
+        
+        // scatter plot on logarithmic scale
+        function drawLogLog(id, map, maxV, maxF, col) {
+            const c=document.getElementById(id); const ctx=c.getContext('2d');
+            c.width=c.clientWidth; c.height=c.clientHeight;
+            ctx.fillStyle="#151515"; ctx.fillRect(0,0,c.width,c.height);
+            
+            const padL=45, padR=10, padB=30, padT=10;
+            const plotW = c.width - padL - padR;
+            const plotH = c.height - padT - padB;
+            
+            if(map.size===0) return;
+            
+            // find minimum value in map for x-axis auto-scaling
+            let minV = Infinity;
+            for(let [v,f] of map) {
+                if(v >= 1 && v < minV) minV = v;
+            }
+            if(minV === Infinity) minV = 1;
+            
+            const lmn = Math.log10(minV);
+            const lmx = Math.log10(maxV||1);
+            const lmy = Math.log10(maxF||1);
+            const xRange = lmx - lmn;
+            
+            // draw axes
+            ctx.strokeStyle="#444"; ctx.lineWidth=1.5;
+            ctx.beginPath();
+            ctx.moveTo(padL, padT);
+            ctx.lineTo(padL, padT + plotH);
+            ctx.lineTo(padL + plotW, padT + plotH);
+            ctx.stroke();
+            
+            // y axis labels (log scale)
+            ctx.fillStyle="#bbb"; ctx.font="10px monospace"; ctx.textAlign="right";
+            for(let i=0; i<=Math.floor(lmy); i++) {
+                let val = Math.pow(10, i);
+                let y = padT + plotH - (i/lmy) * plotH;
+                ctx.fillText(val >= 1000 ? (val/1000)+"k" : val.toString(), padL - 5, y + 4);
+            }
+            
+            // x axis labels (log scale)
+            ctx.textAlign="center";
+            // Show integer powers of 10 within the range
+            for(let i=Math.floor(lmn); i<=Math.floor(lmx); i++) {
+                let val = Math.pow(10, i);
+                let x = padL + ((i - lmn)/xRange) * plotW;
+                ctx.fillText(val >= 1000 ? (val/1000)+"k" : val.toString(), x, padT + plotH + 15);
+            }
+            // show min/max values
+            if(minV !== Math.pow(10, Math.floor(lmn))) {
+                ctx.fillText(minV.toString(), padL, padT + plotH + 15);
+            }
+            if(maxV !== Math.pow(10, Math.floor(lmx))) {
+                let maxLabel = maxV >= 1000 ? (maxV/1000).toFixed(1)+"k" : maxV.toString();
+                ctx.fillText(maxLabel, padL + plotW, padT + plotH + 15);
+            }
+            
+            // Axis titles
+            const xLabel = id === 'plotSize' ? 'Avalanche Size' : 'Duration';
+            ctx.fillText(xLabel, padL + plotW/2, c.height - 5);
+            
+            ctx.save();
+            ctx.translate(12, padT + plotH/2);
+            ctx.rotate(-Math.PI/2);
+            ctx.fillText("Count", 0, 0);
+            ctx.restore();
+            
+            // plot data points
+            ctx.fillStyle = col;
+            for(let [v,f] of map) {
+                if(v<1) continue;
+                let x = padL + ((Math.log10(v) - lmn)/xRange) * plotW;
+                let y = padT + plotH - (Math.log10(f)/lmy) * plotH;
+                ctx.fillRect(x-1.5, y-1.5, 3, 3);
+            }
+        }
+        
+        // display the scene
+        function render() {
+            gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+            gl.viewport(0, 0, canvas.width, canvas.height);
+            gl.clearColor(0.1, 0.1, 0.15, 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+            gl.enable(gl.DEPTH_TEST);
+            
+            // camera projection with 45 deg FOV
+            const aspect = canvas.width / canvas.height;
+            const f = 1.0 / Math.tan(45 * Math.PI / 360);
+            const proj = new Float32Array([f/aspect,0,0,0, 0,f,0,0, 0,0,-1,-1, 0,0,-2,0]);
+            
+            // mouse inputs to viewing directions
+            const cx = Math.sin(rotY) * Math.cos(rotX) * zoom;
+            const cy = Math.sin(rotX) * zoom;
+            const cz = Math.cos(rotY) * Math.cos(rotX) * zoom;
+            
+            // "LookAt" matrix
+            const zinv = 1.0 / Math.sqrt(cx*cx + cy*cy + cz*cz);
+            const zx = cx*zinv, zy = cy*zinv, zz = cz*zinv;
+            const xx = zz, xy = 0, xz = -zx; // Right
+            const yx = zy*xz - zz*xy, yy = zz*xx - zx*xz, yz = zx*xy - zy*xx; // Up
+            const view = new Float32Array([
+                xx, yx, zx, 0,
+                xy, yy, zy, 0,
+                xz, yz, zz, 0,
+                0, 0, -zoom, 1
+            ]);
+
+            gl.useProgram(progRender);
+            gl.uniformMatrix4fv(gl.getUniformLocation(progRender, 'uProjection'), false, proj);
+            gl.uniformMatrix4fv(gl.getUniformLocation(progRender, 'uView'), false, view);
+            gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, texState[currIdx]);
+            gl.uniform1i(gl.getUniformLocation(progRender, 'uState'), 0);
+            gl.uniform1i(gl.getUniformLocation(progRender, 'uGridSize'), GRID_SIZE);
+            
+            // buffer + shader attributes
+            const bind=(n,b,s)=>{
+                const l=gl.getAttribLocation(progRender,n); gl.bindBuffer(gl.ARRAY_BUFFER,b);
+                gl.vertexAttribPointer(l,s,gl.FLOAT,false,0,0); gl.enableVertexAttribArray(l);
+                gl.vertexAttribDivisor(l, (n=='offset')?1:0);
+            };
+            bind('position',vboPos,3); bind('normal',vboNorm,3); bind('offset',vboOff,3);
+            gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ebo);
+            gl.drawElementsInstanced(gl.TRIANGLES, 36, gl.UNSIGNED_SHORT, 0, GRID_SIZE*GRID_SIZE);
+        }
+
+        window.onresize=()=>{canvas.width=window.innerWidth*0.65; canvas.height=window.innerHeight;}; window.onresize();
+        
+        // mouse drag
+        let drag=false,lx=0,ly=0;
+        canvas.onmousedown=e=>{drag=true; lx=e.clientX; ly=e.clientY;}; canvas.onmouseup=()=>drag=false;
+        canvas.onmousemove=e=>{if(drag){rotY+=(e.clientX-lx)*0.01; rotX+=(e.clientY-ly)*0.01; lx=e.clientX; ly=e.clientY;}};
+        canvas.onwheel=e=>zoom+=e.deltaY*0.1;
+        
+        // rain buttom
+        document.getElementById('btnToggleSim').onclick=()=>{
+            if(currentState===STATE.IDLE) { currentState=STATE.RAIN; document.getElementById('btnToggleSim').innerText="Stop Loop"; document.getElementById('btnToggleSim').classList.add('active'); }
+            else { currentState=STATE.IDLE; document.getElementById('btnToggleSim').innerText="Start Rain Loop"; document.getElementById('btnToggleSim').classList.remove('active');}
+        };
+        
+        // simulation speed slider
+        document.getElementById('simSpeed').oninput=e=>{simSteps=parseInt(e.target.value); document.getElementById('speedVal').innerText=simSteps+"x";};
+        document.getElementById('reset').onclick=init;
+
+        init();
+        function loop(){ update(); render(); drawPlots(); requestAnimationFrame(loop); }
+        loop();
+    </script>
+
+</body>
+</html>
